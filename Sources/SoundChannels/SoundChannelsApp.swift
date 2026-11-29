@@ -40,13 +40,23 @@ import CoreAudio
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !model.switchingMode, !model.changingOutput else { return .terminateCancel }
+        model.prepareToTerminate { sender.reply(toApplicationShouldTerminate: $0) }
+        return .terminateLater
+    }
     private func showMixerWindow() {
         if mixerWindow == nil {
-            let hosting = NSHostingController(rootView: MixerView(model: model))
-            hosting.sizingOptions = [.preferredContentSize]
-            let window = NSWindow(contentViewController: hosting)
+            let hosting = NSHostingController(rootView: MixerView(model: model, onSizeChange: { [weak self] size in
+                DispatchQueue.main.async { self?.resizeMixerWindow(to: size) }
+            }))
+            // Apply measured content sizes outside AppKit's constraint pass.
+            hosting.sizingOptions = []
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 164),
+                                  styleMask: [.titled, .closable, .miniaturizable],
+                                  backing: .buffered, defer: false)
+            window.contentViewController = hosting
             window.title = "声之轨"
-            window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
             window.center()
             mixerWindow = window
@@ -56,72 +66,82 @@ import CoreAudio
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    private func resizeMixerWindow(to size: CGSize) {
+        guard let window = mixerWindow else { return }
+        let frame = window.frame
+        let contentSize = CGSize(width: ceil(size.width), height: ceil(size.height))
+        let measuredFrame = window.frameRect(forContentRect: CGRect(origin: .zero, size: contentSize))
+        guard frame.size != measuredFrame.size else { return }
+        var resizedFrame = frame
+        resizedFrame.size = measuredFrame.size
+        resizedFrame.origin.y = frame.maxY - measuredFrame.height
+        if let bottom = window.screen?.visibleFrame.minY {
+            resizedFrame.origin.y = max(bottom, resizedFrame.origin.y)
+        }
+        window.setFrame(resizedFrame, display: true)
+    }
 }
 
 struct MixerView: View {
     @ObservedObject var model: AudioModel
-    @AppStorage("appsExpanded") private var appsExpanded = false
+    var onSizeChange: (CGSize) -> Void = { _ in }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Image(systemName: "waveform.path").font(.title2).foregroundStyle(.tint)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("声之轨").font(.headline)
-                    Text("让每个声音，各就各位").font(.caption).foregroundStyle(.secondary)
-                }
+                Text("声之轨").font(.headline)
                 Spacer()
+                Toggle("独立控制", isOn: Binding(get: { model.independent }, set: { model.setIndependent($0) }))
+                    .font(.subheadline.weight(.medium))
+                    .toggleStyle(ClearSwitchStyle())
+                    .disabled(model.switchingMode || model.changingOutput)
             }
-            VStack(alignment: .leading, spacing: 8) {
-                Label("系统输出", systemImage: "speaker.wave.2").font(.subheadline.weight(.medium))
-                Picker("系统输出", selection: Binding(get: { model.defaultOutput }, set: { model.setDefaultOutput($0) })) {
-                    ForEach(model.devices) { device in Text(device.name).tag(device.id) }
-                }.labelsHidden()
-                if model.masterVolumeAvailable {
-                    HStack(spacing: 10) {
-                        Image(systemName: model.masterVolume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .foregroundStyle(.secondary)
-                        VolumeSlider(value: Binding(get: { model.masterVolume }, set: { model.setMasterVolume($0) }),
-                               onEditingChanged: { model.adjustingMasterVolume = $0 })
-                            .frame(height: 20)
-                            .accessibilityLabel("系统总音量")
-                        Text("\(Int((model.masterVolume * 100).rounded()))%")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 36, alignment: .trailing)
-                    }
-                } else {
-                    Text("此设备的音量由设备本身控制").font(.caption).foregroundStyle(.secondary)
+
+            Picker("输出设备", selection: Binding(get: { model.defaultOutput }, set: { model.setDefaultOutput($0) })) {
+                ForEach(model.devices) { device in Text(device.name).tag(device.id) }
+            }.disabled(model.switchingMode || model.changingOutput)
+
+            if model.switchingMode {
+                ProgressView().controlSize(.small).accessibilityLabel("正在切换音量模式")
+            } else if model.independent {
+                Divider()
+                if model.usesMicrophone {
+                    Text("语音通话可能压低其他应用的声音。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-            }
-            Divider()
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) { appsExpanded.toggle() }
-            } label: {
-                HStack {
-                    Text("应用音量").font(.subheadline.weight(.semibold))
-                    Spacer()
-                    if !model.enabled.isEmpty {
-                        Text("\(model.enabled.count) 个正在控制").font(.caption).foregroundStyle(.secondary)
+                if model.applications.isEmpty {
+                    Text("播放音频后，应用会出现在这里。")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity).padding(.vertical, 20)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(model.applications) { app in
+                                AppRow(app: app, model: model)
+                            }
+                        }
                     }
-                    Image(systemName: "chevron.right").font(.caption.weight(.semibold))
-                        .rotationEffect(.degrees(appsExpanded ? 90 : 0)).foregroundStyle(.secondary)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel(appsExpanded ? "收起应用音量" : "展开应用音量")
-            if appsExpanded {
-            Text("默认跟随上方系统输出；开启后可单独调整应用。")
-                .font(.caption).foregroundStyle(.secondary)
-            if model.applications.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "music.note").font(.title2)
-                    Text("先播放一段音乐或视频")
-                    Text("使用音频的应用会出现在这里").font(.caption)
-                }.foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 24)
+                    .frame(height: min(430, CGFloat(model.applications.count) * 104 - 8))
+                    .disabled(model.changingOutput)
+                }
+            } else if model.masterVolumeAvailable {
+                HStack(spacing: 10) {
+                    Image(systemName: model.masterVolume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .foregroundStyle(.secondary)
+                    VolumeSlider(value: Binding(get: { model.masterVolume }, set: { model.setMasterVolume($0) }),
+                                 onEditingChanged: { model.adjustingMasterVolume = $0 })
+                        .frame(height: 20)
+                        .accessibilityLabel("全局音量")
+                    Text("\(Int((model.masterVolume * 100).rounded()))%")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .frame(width: 36, alignment: .trailing)
+                }
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 10) {
-                        ForEach(model.applications) { app in AppRow(app: app, model: model).disabled(model.restoringAll) }
-                    }
-                }.frame(height: min(430, CGFloat(model.applications.count) * 74 + CGFloat(model.enabled.count) * 64))
+                Text("此设备的音量由设备本身控制").font(.caption).foregroundStyle(.secondary)
             }
-            }
+
             if let error = model.error {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
@@ -132,54 +152,62 @@ struct MixerView: View {
                     }.font(.caption)
                 }
             }
-            Divider()
+
             HStack {
-                Button(model.restoringAll ? "正在恢复系统播放…" : "恢复所有应用") { model.restoreAll() }
-                    .disabled(model.restoringAll || !model.canRestoreAll)
                 Spacer()
                 Button("退出") { model.quit() }
+                    .disabled(model.switchingMode || model.changingOutput)
             }.font(.caption)
-        }.padding(18).frame(width: 390)
+        }
+        .padding(18)
+        .frame(width: 390)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGSize.self, of: \.size, action: onSizeChange)
     }
 }
 
 struct AppRow: View {
     let app: AudioApplication
     @ObservedObject var model: AudioModel
-    private var isEnabled: Bool { model.enabled.contains(app.id) }
+
     private var setting: AppSetting { model.setting(app.id) }
+    private var status: String? {
+        if model.starting.contains(app.id) { return "正在切换播放路径…" }
+        if model.failures.contains(app.id) { return "独立控制不可用" }
+        if app.playing, app.usingInput, model.isNative(app) {
+            return model.limited.contains(app.id) ? "原生通话 · 受设备音量限制" : "原生通话"
+        }
+        if model.limited.contains(app.id) { return "设备音量受限" }
+        return nil
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 9) {
-                if let icon = app.icon { Image(nsImage: icon).resizable().frame(width: 28, height: 28) }
-                else { Image(systemName: "app.fill").font(.title2).frame(width: 28) }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(app.name).font(.subheadline.weight(.medium)).lineLimit(1)
-                    Text(model.starting.contains(app.id) ? (isEnabled ? "正在切换输出…" : "正在开启音频控制…") : (isEnabled ? "音频控制已开启" : "跟随系统输出"))
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                if let icon = app.icon { Image(nsImage: icon).resizable().frame(width: 24, height: 24) }
+                else { Image(systemName: "app.fill").font(.title2).frame(width: 24) }
+                Text(app.name).font(.subheadline.weight(.medium)).lineLimit(1)
                 Spacer(minLength: 0)
-                Toggle("控制\(app.name)", isOn: Binding(get: { isEnabled || model.starting.contains(app.id) }, set: { model.toggle(app, $0) }))
-                    .labelsHidden().toggleStyle(ClearSwitchStyle()).disabled(model.restoringAll)
+                if let status { Text(status).font(.caption2).foregroundStyle(.secondary) }
             }
-            if isEnabled {
-                HStack {
-                    Button { model.setMuted(app.id) } label: {
-                        Image(systemName: setting.muted ? "speaker.slash.fill" : "speaker.wave.2.fill").frame(width: 20)
-                    }.buttonStyle(.plain).accessibilityLabel(setting.muted ? "取消静音" : "静音")
-                    VolumeSlider(value: Binding(get: { setting.volume }, set: { model.setVolume(app.id, $0) }))
-                        .frame(height: 20)
-                        .accessibilityLabel("\(app.name)音量")
-                    Text("\(Int(setting.volume * 100))%")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 36, alignment: .trailing)
-                }
-                Picker("输出到", selection: Binding(get: { setting.outputUID }, set: { model.setOutput(app, $0) })) {
-                    Text("跟随系统输出").tag("")
-                    ForEach(model.devices) { device in Text(device.name).tag(device.uid) }
-                }.font(.caption)
-                    .disabled(model.starting.contains(app.id))
+            HStack {
+                Button { model.setMuted(app) } label: {
+                    Image(systemName: setting.muted ? "speaker.slash.fill" : "speaker.wave.2.fill").frame(width: 20)
+                }.buttonStyle(.plain).accessibilityLabel(setting.muted ? "取消静音" : "静音")
+                VolumeSlider(value: Binding(get: { setting.volume }, set: { model.setVolume(app, $0) }))
+                    .frame(height: 20)
+                    .accessibilityLabel("\(app.name)音量")
+                Text("\(Int((setting.volume * 100).rounded()))%")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .frame(width: 36, alignment: .trailing)
             }
-        }.padding(12).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+            Picker("输出到", selection: Binding(get: { setting.outputUID }, set: { model.setOutput(app, $0) })) {
+                Text("跟随默认设备").tag("")
+                ForEach(model.devices) { device in Text(device.name).tag(device.uid) }
+            }.font(.caption)
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -187,6 +215,7 @@ struct ClearSwitchStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button { configuration.isOn.toggle() } label: {
             HStack(spacing: 6) {
+                configuration.label
                 Capsule()
                     .fill(configuration.isOn ? Color.blue : Color.secondary.opacity(0.28))
                     .frame(width: 34, height: 20)

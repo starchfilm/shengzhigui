@@ -2,64 +2,57 @@ import AppKit
 import Combine
 import CoreAudio
 
-struct AppSetting: Codable {
-    var volume: Double = 1
+struct AppSetting {
+    var volume: Double
     var muted = false
     var outputUID = ""
+
+    var effectiveVolume: Float { muted ? 0 : Float(volume) }
+
+    func keepsNativePlayback(initialVolume: Double, duringCall: Bool) -> Bool {
+        guard !muted, outputUID.isEmpty else { return false }
+        return abs(volume - initialVolume) < 0.001 || (duringCall && volume > initialVolume)
+    }
 }
 
 @MainActor final class AudioModel: ObservableObject {
-    @Published var devices: [OutputDevice] = []
-    @Published var applications: [AudioApplication] = []
-    @Published var defaultOutput: UInt32 = 0
-    @Published var settings: [String: AppSetting] = [:]
-    @Published var enabled: Set<String> = []
-    @Published var starting: Set<String> = []
-    @Published var restoringAll = false
+    @Published private(set) var devices: [OutputDevice] = []
+    @Published private(set) var applications: [AudioApplication] = []
+    @Published private(set) var defaultOutput: AudioObjectID = 0
+    @Published private(set) var independent = false
+    @Published private(set) var switchingMode = false
+    @Published private(set) var changingOutput = false
+    @Published private(set) var starting: Set<String> = []
+    @Published private(set) var limited: Set<String> = []
+    @Published private(set) var failures: Set<String> = []
+    @Published private(set) var usesMicrophone = false
+    @Published private(set) var masterVolume: Double = 1
+    @Published private(set) var masterVolumeAvailable = false
     @Published var error: String?
-    @Published var masterVolume: Double = 1
-    @Published var masterVolumeAvailable = false
     var adjustingMasterVolume = false
+
+    @Published private var settings: [String: AppSetting] = [:]
+    private var terminating = false
+    private var initialVolume: Double = 1
+    private var initialOutputID: AudioObjectID = 0
+    private var outputBaselines: [String: Float] = [:]
+    private var failedProcesses: [String: [AudioObjectID]] = [:]
     private var routeStates: [String: RouteSnapshot] = [:]
     private let controller = AudioController()
-    private var generations: [String: UUID] = [:]
     private let hardwareQueue = DispatchQueue(label: "com.starchfilm.SoundChannels.hardware", qos: .userInitiated)
     private var refreshing = false
-    private var sampling = false
-    private var pendingSave: DispatchWorkItem?
+    private var pendingMix: DispatchWorkItem?
     private var timer: Timer?
-    private var meterTimer: Timer?
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: "appSettings"),
-           let saved = try? JSONDecoder().decode([String: AppSetting].self, from: data) { settings = saved }
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                guard !self.sampling else { return }
-                self.sampling = true
-                self.controller.sample { [weak self] states in
-                    guard let self else { return }
-                    self.sampling = false
-                    self.routeStates = states
-                }
-            }
-        }
     }
-    func setting(_ id: String) -> AppSetting { settings[id] ?? AppSetting() }
-    func save() {
-        pendingSave?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.persistSettings() }
-        pendingSave = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
-    }
-    private func persistSettings() {
-        if let data = try? JSONEncoder().encode(settings) { UserDefaults.standard.set(data, forKey: "appSettings") }
-    }
+
+    func setting(_ id: String) -> AppSetting { settings[id] ?? AppSetting(volume: initialVolume) }
+
     func refresh() {
         guard !refreshing else { return }
         refreshing = true
@@ -67,13 +60,32 @@ struct AppSetting: Codable {
             let devices = Hardware.devices
             let output = Hardware.defaultOutput
             let applications = Hardware.applications
-            let volume = Hardware.outputVolume(output)
+            let volumes = Dictionary(uniqueKeysWithValues: devices.compactMap { device in
+                Hardware.outputVolume(device.id).map { (device.uid, $0) }
+            })
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.refreshing = false
+                guard !self.terminating else { return }
                 if self.devices != devices { self.devices = devices }
                 self.defaultOutput = output
-                // Keep rows in place while audio activity changes.
+                if !self.independent, !self.adjustingMasterVolume {
+                    let volume = devices.first { $0.id == output }.flatMap { volumes[$0.uid] }
+                    self.masterVolumeAvailable = volume != nil
+                    if let volume { self.masterVolume = Double(volume) }
+                }
+                guard self.independent, !self.switchingMode else { return }
+                self.outputBaselines.merge(volumes) { original, _ in original }
+                if self.initialOutputID != output {
+                    let uid = devices.first { $0.id == output }?.uid
+                    let nextVolume = uid.flatMap { self.outputBaselines[$0] } ?? 1
+                    let inherited = self.applications.filter {
+                        self.setting($0.id).keepsNativePlayback(initialVolume: self.initialVolume, duringCall: false)
+                    }
+                    for app in inherited { self.settings.removeValue(forKey: app.id) }
+                    self.initialOutputID = output
+                    self.initialVolume = Double(nextVolume)
+                }
                 let order = self.applications.map(\.id)
                 self.applications = applications.sorted {
                     let left = order.firstIndex(of: $0.id) ?? Int.max
@@ -81,48 +93,82 @@ struct AppSetting: Codable {
                     if left != right { return left < right }
                     return $0.name.localizedStandardCompare($1.name) == .orderedAscending
                 }
-                if !self.adjustingMasterVolume {
-                    self.masterVolumeAvailable = volume != nil
-                    if let volume { self.masterVolume = Double(volume) }
+                self.usesMicrophone = applications.contains { $0.playing && $0.usingInput }
+                for app in applications where self.failedProcesses[app.id] != app.processes.sorted() {
+                    self.failures.remove(app.id)
                 }
-                self.reconcileRoutes()
+                self.controller.sample { [weak self] states in
+                    guard let self, self.independent, !self.switchingMode, !self.terminating else { return }
+                    self.routeStates = states
+                    self.reconcileRoutes()
+                }
             }
         }
     }
-    private func reconcileRoutes() {
-        guard !restoringAll else { return }
-        for id in Array(enabled) {
-            guard let app = applications.first(where: { $0.id == id }) else {
-                disable(id); continue
+
+    func setIndependent(_ enabled: Bool) {
+        guard enabled != independent, !switchingMode, !changingOutput else { return }
+        switchingMode = true
+        error = nil
+        if enabled {
+            hardwareQueue.async {
+                let device = Hardware.defaultOutput
+                let volume = Hardware.outputVolume(device)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.initialVolume = Double(volume ?? 1)
+                    self.initialOutputID = device
+                    if let uid = self.devices.first(where: { $0.id == device })?.uid, let volume {
+                        self.outputBaselines[uid] = volume
+                    }
+                    self.independent = true
+                    self.switchingMode = false
+                    self.refresh()
+                }
             }
-            let s = setting(id)
-            guard s.outputUID.isEmpty || devices.contains(where: { $0.uid == s.outputUID }) else {
-                disable(id)
-                error = "\(app.name)的输出设备已断开，已恢复应用原来的播放路径。"
-                continue
-            }
-            let device = selectedDevice(id)
-            if let route = routeStates[id], route.processes != app.processes.sorted() || route.deviceUID != device?.uid || !route.running {
-                start(app)
-            }
+        } else {
+            restoreGlobal()
         }
     }
-    private func selectedDevice(_ id: String) -> OutputDevice? {
-        let uid = setting(id).outputUID
-        return devices.first { uid.isEmpty ? $0.id == defaultOutput : $0.uid == uid }
+
+    func setDefaultOutput(_ id: AudioObjectID) {
+        guard id != defaultOutput, !switchingMode, !changingOutput else { return }
+        changingOutput = true
+        if independent {
+            pendingMix?.cancel()
+            pendingMix = nil
+            controller.updateMix(levels: currentLevels, outputs: devices, baselines: outputBaselines,
+                                 raiseableOutputs: []) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success: self.changeDefaultOutput(id)
+                case .failure(let error):
+                    self.changingOutput = false
+                    self.error = error.localizedDescription
+                }
+            }
+        } else {
+            changeDefaultOutput(id)
+        }
     }
-    func setDefaultOutput(_ id: UInt32) {
-        guard id != defaultOutput else { return }
-        defaultOutput = id
+
+    private func changeDefaultOutput(_ id: AudioObjectID) {
         hardwareQueue.async {
             let result = Result { try Hardware.set(Hardware.system, kAudioHardwarePropertyDefaultOutputDevice, id) }
-            DispatchQueue.main.async {
-                if case .failure(let error) = result { self.error = error.localizedDescription }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.changingOutput = false
+                switch result {
+                case .success: self.defaultOutput = id
+                case .failure(let error): self.error = error.localizedDescription
+                }
                 self.refresh()
             }
         }
     }
+
     func setMasterVolume(_ volume: Double) {
+        guard !independent, !switchingMode, !changingOutput else { return }
         masterVolume = volume
         let device = defaultOutput
         hardwareQueue.async {
@@ -130,104 +176,182 @@ struct AppSetting: Codable {
             catch { DispatchQueue.main.async { self.error = error.localizedDescription } }
         }
     }
-    func setVolume(_ id: String, _ volume: Double) {
-        var s = setting(id); s.volume = volume; settings[id] = s
-        controller.setGain(id, s.muted ? 0 : Float(volume)); save()
+
+    func setVolume(_ app: AudioApplication, _ volume: Double) {
+        updateSetting(app) { $0.volume = volume }
     }
-    func setMuted(_ id: String) {
-        var s = setting(id); s.muted.toggle(); settings[id] = s
-        controller.setGain(id, s.muted ? 0 : Float(s.volume)); save()
+
+    func setMuted(_ app: AudioApplication) {
+        updateSetting(app) { $0.muted.toggle() }
     }
+
     func setOutput(_ app: AudioApplication, _ uid: String) {
-        guard setting(app.id).outputUID != uid, !starting.contains(app.id) else { return }
-        var s = setting(app.id); s.outputUID = uid; settings[app.id] = s; save()
-        if enabled.contains(app.id) { start(app) }
+        updateSetting(app) { $0.outputUID = uid }
     }
-    func toggle(_ app: AudioApplication, _ on: Bool) {
-        if on { start(app) } else { disable(app.id) }
-    }
-    private func start(_ app: AudioApplication) {
-        guard !restoringAll, !starting.contains(app.id) else { return }
-        guard let device = selectedDevice(app.id) else {
-            enabled.remove(app.id); error = "没有找到可用的输出设备。"; return
+
+    private func updateSetting(_ app: AudioApplication, _ update: (inout AppSetting) -> Void) {
+        guard independent, !switchingMode, !changingOutput else { return }
+        var current = setting(app.id)
+        update(&current)
+        settings[app.id] = current
+        failures.remove(app.id)
+        guard pendingMix == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingMix = nil
+            self?.reconcileRoutes()
         }
-        let s = setting(app.id)
-        let generation = UUID()
-        generations[app.id] = generation
+        pendingMix = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: work)
+    }
+
+    func isNative(_ app: AudioApplication) -> Bool {
+        setting(app.id).keepsNativePlayback(initialVolume: initialVolume, duringCall: app.playing && app.usingInput)
+    }
+
+    private func selectedDevice(_ app: AudioApplication) -> OutputDevice? {
+        let uid = setting(app.id).outputUID
+        return devices.first { uid.isEmpty ? $0.id == defaultOutput : $0.uid == uid }
+    }
+
+    private var currentLevels: [String: Float] {
+        Dictionary(uniqueKeysWithValues: applications.map { ($0.id, setting($0.id).effectiveVolume) })
+    }
+
+    private func reconcileRoutes() {
+        guard independent, !switchingMode, !changingOutput, !terminating else { return }
+        var groups: [String: [AudioApplication]] = [:]
+        for app in applications {
+            let value = setting(app.id)
+            if !value.outputUID.isEmpty, !devices.contains(where: { $0.uid == value.outputUID }) {
+                var restored = value
+                restored.outputUID = ""
+                settings[app.id] = restored
+                failures.remove(app.id)
+                error = "\(app.name)的输出设备已断开，已改用默认设备。"
+            }
+            if let output = selectedDevice(app), app.playing || routeStates[app.id] != nil {
+                groups[output.uid, default: []].append(app)
+            }
+        }
+
+        let levels = currentLevels
+        let nativeCallIDs = Set(applications.filter { $0.playing && $0.usingInput && isNative($0) }.map(\.id))
+        var wanted: [String: (AudioApplication, OutputDevice)] = [:]
+        var raiseableOutputs: Set<String> = []
+        for output in devices {
+            guard let apps = groups[output.uid] else { continue }
+            let aboveBaseline = apps.contains {
+                !isNative($0) && (levels[$0.id] ?? 0) > (outputBaselines[output.uid] ?? 1) + 0.001
+            }
+            // Keep a native voice client at its existing hardware volume.
+            // Only the built-in output can be guaranteed to remain connected for restoration.
+            let canRaise = aboveBaseline && output.isBuiltIn && output.id == defaultOutput && !usesMicrophone
+            for app in apps where canRaise || !isNative(app) {
+                wanted[app.id] = (app, output)
+            }
+            if canRaise, applications.filter(\.playing).allSatisfy({ app in
+                guard let target = selectedDevice(app) else { return false }
+                return routeMatches(app, target) && !starting.contains(app.id) && !failures.contains(app.id)
+            }), apps.allSatisfy({
+                routeMatches($0, output)
+            }) {
+                raiseableOutputs.insert(output.uid)
+            }
+        }
+
+        // Lower the device before releasing any route back to its native output.
+        controller.updateMix(levels: levels, outputs: devices, baselines: outputBaselines,
+                             raiseableOutputs: raiseableOutputs, nativeCallIDs: nativeCallIDs) { [weak self] result in
+            guard let self, self.independent, !self.switchingMode, !self.terminating else { return }
+            switch result {
+            case .success(let ids):
+                if self.limited != ids { self.limited = ids }
+            case .failure(let error): self.error = error.localizedDescription
+            }
+        }
+        for id in Array(routeStates.keys) where wanted[id] == nil && !starting.contains(id) {
+            stop(id)
+        }
+        for (id, entry) in wanted where !routeMatches(entry.0, entry.1) &&
+            !starting.contains(id) && !failures.contains(id) {
+            start(entry.0, device: entry.1)
+        }
+    }
+
+    private func routeMatches(_ app: AudioApplication, _ output: OutputDevice) -> Bool {
+        guard let state = routeStates[app.id] else { return false }
+        return state.running && state.processes == app.processes.sorted() && state.deviceUID == output.uid
+    }
+
+    private func start(_ app: AudioApplication, device: OutputDevice) {
         starting.insert(app.id)
-        controller.configure(app: app, device: device, gain: s.muted ? 0 : Float(s.volume), generation: generation) { [weak self] result in
-                guard let self, self.generations[app.id] == generation else {
-                    self?.controller.stop(app.id, generation: generation)
-                    return
-                }
-                self.starting.remove(app.id)
-                switch result {
-                case .success(let state):
-                    self.routeStates[app.id] = state
-                    self.enabled.insert(app.id)
-                    let latest = self.setting(app.id)
-                    self.controller.setGain(app.id, latest.muted ? 0 : Float(latest.volume))
-                case .failure(let error):
-                    self.error = error.localizedDescription
-                    if let previous = self.routeStates[app.id] {
-                        var restored = self.setting(app.id)
-                        restored.outputUID = previous.deviceUID
-                        self.settings[app.id] = restored
-                        self.save()
-                    }
-                }
+        controller.configure(app: app, device: device, gain: setting(app.id).effectiveVolume,
+                             followsDeviceScale: true) { [weak self] result in
+            guard let self else { return }
+            self.starting.remove(app.id)
+            guard self.independent, !self.terminating, !self.switchingMode else { return }
+            switch result {
+            case .success(let state): self.routeStates[app.id] = state
+            case .failure(let error):
+                self.failedProcesses[app.id] = app.processes.sorted()
+                self.failures.insert(app.id)
+                self.error = "\(app.name) · \(error.localizedDescription)"
+            }
+            self.reconcileRoutes()
         }
     }
-    func disable(_ id: String) {
-        guard !restoringAll, !starting.contains(id) else { return }
-        generations.removeValue(forKey: id)
+
+    private func stop(_ id: String) {
         starting.insert(id)
         controller.stop(id) { [weak self] result in
             guard let self else { return }
             self.starting.remove(id)
+            guard self.independent, !self.terminating, !self.switchingMode else { return }
             switch result {
-            case .success: self.routeStates.removeValue(forKey: id); self.enabled.remove(id)
+            case .success: self.routeStates.removeValue(forKey: id)
             case .failure(let error): self.error = error.localizedDescription
             }
         }
     }
-    var canRestoreAll: Bool {
-        !enabled.isEmpty || !starting.isEmpty || settings.values.contains {
-            $0.volume != 1 || $0.muted || !$0.outputUID.isEmpty
-        }
+
+    func quit() {
+        NSApp.terminate(nil)
     }
-    func restoreAll() {
-        guard !restoringAll else { return }
-        restoringAll = true
-        generations.removeAll(); starting.removeAll()
+
+    func prepareToTerminate(_ completion: @escaping (Bool) -> Void) {
+        guard !switchingMode, !changingOutput else { completion(false); return }
+        switchingMode = true
+        terminating = true
+        restoreGlobal(completion: completion)
+    }
+
+    private func restoreGlobal(completion: ((Bool) -> Void)? = nil) {
+        pendingMix?.cancel()
+        pendingMix = nil
         controller.stopAll { [weak self] result in
             guard let self else { return }
+            self.switchingMode = false
             switch result {
             case .success:
-                self.restoringAll = false
+                self.independent = false
+                self.routeStates.removeAll()
                 self.settings.removeAll()
-                self.pendingSave?.cancel()
-                self.persistSettings()
-                self.routeStates.removeAll(); self.enabled.removeAll()
+                self.starting.removeAll()
+                self.failures.removeAll()
+                self.failedProcesses.removeAll()
+                self.limited.removeAll()
+                self.outputBaselines.removeAll()
+                self.applications.removeAll()
+                self.usesMicrophone = false
+                if let completion { completion(true) } else { self.refresh() }
             case .failure(let error):
-                self.controller.sample { states in
-                    self.routeStates = states
-                    self.enabled = Set(states.keys)
-                    self.restoringAll = false
-                    self.error = "恢复系统播放未完成，请重试。\(error.localizedDescription)"
-                }
+                self.terminating = false
+                self.error = "恢复全局音量未完成，请重试。\(error.localizedDescription)"
+                completion?(false)
             }
         }
     }
-    func quit() {
-        pendingSave?.cancel(); persistSettings()
-        controller.stopAll { [weak self] result in
-            switch result {
-            case .success: NSApp.terminate(nil)
-            case .failure(let error): self?.error = error.localizedDescription
-            }
-        }
-    }
+
     func openPrivacy() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(url) }
     }

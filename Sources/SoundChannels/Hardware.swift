@@ -62,6 +62,23 @@ enum Hardware {
     static func outputVolume(_ device: AudioObjectID) -> Float? {
         volumeAddresses(device).compactMap { readVolume(device, $0) }.max()
     }
+    static func outputMuted(_ device: AudioObjectID) -> Bool {
+        (try? value(device, kAudioDevicePropertyMute, initial: UInt32(0),
+                    scope: kAudioDevicePropertyScopeOutput)) == 1
+    }
+    static func outputGain(_ device: AudioObjectID, at volume: Float) -> Float {
+        guard volume > 0 else { return 0 }
+        var property = address(kAudioDevicePropertyVolumeScalarToDecibels, kAudioDevicePropertyScopeOutput)
+        for element: UInt32 in [kAudioObjectPropertyElementMain, 1, 2] {
+            property.mElement = element
+            var decibels = volume, size = UInt32(MemoryLayout<Float>.size)
+            if AudioObjectGetPropertyData(device, &property, 0, nil, &size, &decibels) == noErr,
+               decibels.isFinite {
+                return pow(10, decibels / 20)
+            }
+        }
+        return volume
+    }
     static func setOutputVolume(_ device: AudioObjectID, _ value: Float) throws {
         let properties = volumeAddresses(device)
         guard !properties.isEmpty else { throw AudioFailure(operation: "此设备不支持系统音量调节", status: kAudioHardwareUnsupportedOperationError) }
@@ -80,7 +97,8 @@ enum Hardware {
                   let uid = string(id, kAudioDevicePropertyDeviceUID), !uid.hasPrefix("SoundChannels.") else { return nil }
             let name = string(id, kAudioObjectPropertyName) ?? "音频设备"
             guard !uid.hasPrefix("CADefaultDeviceAggregate-"), !name.hasPrefix("CADefaultDeviceAggregate-") else { return nil }
-            return OutputDevice(id: id, uid: uid, name: name)
+            let transport = try? value(id, kAudioDevicePropertyTransportType, initial: UInt32(0))
+            return OutputDevice(id: id, uid: uid, name: name, isBuiltIn: transport == kAudioDeviceTransportTypeBuiltIn)
         }
     }
     static var applications: [AudioApplication] {
@@ -104,10 +122,14 @@ enum Hardware {
             if key == Bundle.main.bundleIdentifier { continue }
             let active = ((try? value(object, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0))) ?? 0) != 0
             guard app?.activationPolicy == .regular || active else { continue }
+            let usingInput = ((try? value(object, kAudioProcessPropertyIsRunningInput, initial: UInt32(0))) ?? 0) != 0
             if var existing = grouped[key] {
-                existing.processes.append(object); existing.playing = existing.playing || active; grouped[key] = existing
+                existing.processes.append(object)
+                existing.playing = existing.playing || active
+                existing.usingInput = existing.usingInput || usingInput
+                grouped[key] = existing
             } else {
-                grouped[key] = AudioApplication(id: key, name: app?.localizedName ?? (bundleID.isEmpty ? "进程 \(pid)" : bundleID), icon: app?.icon, processes: [object], playing: active)
+                grouped[key] = AudioApplication(id: key, name: app?.localizedName ?? (bundleID.isEmpty ? "进程 \(pid)" : bundleID), icon: app?.icon, processes: [object], playing: active, usingInput: usingInput)
             }
         }
         return grouped.values.sorted {
@@ -121,6 +143,7 @@ struct OutputDevice: Identifiable, Equatable {
     let id: AudioObjectID
     let uid: String
     let name: String
+    var isBuiltIn = false
 }
 struct AudioApplication: Identifiable {
     let id: String
@@ -128,4 +151,5 @@ struct AudioApplication: Identifiable {
     let icon: NSImage?
     var processes: [AudioObjectID]
     var playing: Bool
+    var usingInput = false
 }
