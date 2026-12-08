@@ -11,32 +11,48 @@ struct SCBridge {
     float left[CAPACITY], right[CAPACITY];
     _Atomic unsigned long long written, read;
     _Atomic float gain, peak;
-    double ratio, fraction;
+    double inputRate, outputRate, ratio, fraction;
     float currentGain;
     unsigned long long cursor;
     float kernel[PHASES + 1][TAPS];
 };
+
+static void SCBridgeConfigureKernel(SCBridge *b, double inputRate, double outputRate) {
+    b->inputRate = inputRate;
+    b->outputRate = outputRate;
+    b->ratio = inputRate / outputRate;
+    // Construct the band-limited interpolation table off the audio thread.
+    const double pi = 3.14159265358979323846;
+    double cutoff = b->ratio > 1 ? 0.94 / b->ratio : 1;
+    for (unsigned phase = 0; phase <= PHASES; phase++) {
+        double sum = 0;
+        for (unsigned j = 0; j < TAPS; j++) {
+            double x = (double)j - 31 - (double)phase / PHASES;
+            double sinc = fabs(x) < 1e-12 ? cutoff : sin(pi * cutoff * x) / (pi * x);
+            double window = fabs(x) >= 32 ? 0 : 0.42 + 0.5*cos(pi*x/32) + 0.08*cos(2*pi*x/32);
+            b->kernel[phase][j] = (float)(sinc * window);
+            sum += sinc * window;
+        }
+        for (unsigned j = 0; j < TAPS; j++) b->kernel[phase][j] /= (float)sum;
+    }
+}
+
 SCBridge *SCBridgeCreate(double inputRate, double outputRate) {
     if (inputRate <= 0 || outputRate <= 0) return NULL;
     SCBridge *b = calloc(1, sizeof(SCBridge));
     if (b) {
-        b->ratio = inputRate / outputRate; b->gain = 1; b->currentGain = 0;
-        // Construct the band-limited interpolation table off the audio thread.
-        const double pi = 3.14159265358979323846;
-        double cutoff = b->ratio > 1 ? 0.94 / b->ratio : 1;
-        for (unsigned phase = 0; phase <= PHASES; phase++) {
-            double sum = 0;
-            for (unsigned j = 0; j < TAPS; j++) {
-                double x = (double)j - 31 - (double)phase / PHASES;
-                double sinc = fabs(x) < 1e-12 ? cutoff : sin(pi * cutoff * x) / (pi * x);
-                double window = fabs(x) >= 32 ? 0 : 0.42 + 0.5*cos(pi*x/32) + 0.08*cos(2*pi*x/32);
-                b->kernel[phase][j] = (float)(sinc * window);
-                sum += sinc * window;
-            }
-            for (unsigned j = 0; j < TAPS; j++) b->kernel[phase][j] /= (float)sum;
-        }
+        b->gain = 1; b->currentGain = 0;
+        SCBridgeConfigureKernel(b, inputRate, outputRate);
     }
     return b;
+}
+
+bool SCBridgeSetOutputRate(SCBridge *b, double outputRate) {
+    if (!b || outputRate <= 0) return false;
+    if (fabs(b->outputRate - outputRate) < 1e-6) return true;
+    SCBridgeConfigureKernel(b, b->inputRate, outputRate);
+    b->fraction = 0;
+    return true;
 }
 void SCBridgeDestroy(SCBridge *b) { free(b); }
 void SCBridgeSetGain(SCBridge *b, float gain) { atomic_store_explicit(&b->gain, fmaxf(0, fminf(1, gain)), memory_order_relaxed); }

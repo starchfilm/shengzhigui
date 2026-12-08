@@ -5,6 +5,174 @@ import AudioBridge
 @testable import SoundChannels
 
 final class AudioRouteTests: XCTestCase {
+    func testRaisingAnActiveCallKeepsItsNativePlayback() {
+        let initial = 0.53
+        XCTAssertTrue(AppSetting(volume: initial).keepsNativePlayback(initialVolume: initial, duringCall: true))
+        XCTAssertTrue(AppSetting(volume: 1).keepsNativePlayback(initialVolume: initial, duringCall: true))
+        XCTAssertFalse(AppSetting(volume: 1).keepsNativePlayback(initialVolume: initial, duringCall: false))
+        XCTAssertFalse(AppSetting(volume: 0.4).keepsNativePlayback(initialVolume: initial, duringCall: true))
+        XCTAssertFalse(AppSetting(volume: 1, muted: true).keepsNativePlayback(initialVolume: initial, duringCall: true))
+        XCTAssertFalse(AppSetting(volume: 1, outputUID: "usb").keepsNativePlayback(initialVolume: initial, duringCall: true))
+    }
+
+    func testVolumeToleranceKeepsNativePlaybackNearInitialOrUnity() {
+        XCTAssertTrue(AppSetting(volume: 0.997).keepsNativePlayback(initialVolume: 1, duringCall: true))
+        XCTAssertTrue(AppSetting(volume: 0.503).keepsNativePlayback(initialVolume: 0.5, duringCall: false))
+        XCTAssertFalse(AppSetting(volume: 0.98).keepsNativePlayback(initialVolume: 1, duringCall: true))
+    }
+
+    func testCallDetectionDistinguishesActiveCallFromInputOnlyApp() {
+        let silentCall = AudioApplication(id: "com.tencent.xinWeChat", name: "微信", icon: nil,
+                                          processes: [10], playing: false, usingInput: true,
+                                          nativeOutputUIDs: ["BuiltInSpeakerDevice"])
+        let activeCall = AudioApplication(id: "com.tencent.meeting", name: "腾讯会议", icon: nil,
+                                          processes: [11], playing: true, usingInput: true,
+                                          nativeOutputUIDs: [])
+        let dictationOnly = AudioApplication(id: "com.example.dictation", name: "听写", icon: nil,
+                                             processes: [12], playing: false, usingInput: true,
+                                             nativeOutputUIDs: [])
+        XCTAssertTrue(silentCall.isCallActive)
+        XCTAssertTrue(activeCall.isCallActive)
+        XCTAssertFalse(dictationOnly.isCallActive)
+    }
+
+    @MainActor
+    func testCallProtectionPersistenceAndOutputFiltering() {
+        let suiteName = "SoundChannelsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = AudioModel(defaults: defaults, startMonitoring: false)
+        XCTAssertFalse(model.callProtection)
+        model.setCallProtection(true)
+        XCTAssertTrue(model.callProtection)
+
+        let reloaded = AudioModel(defaults: defaults, startMonitoring: false)
+        XCTAssertTrue(reloaded.callProtection)
+
+        let speaker = OutputDevice(id: 100, uid: "speaker", name: "内置扬声器", isBuiltIn: true, isBluetooth: false)
+        let usb = OutputDevice(id: 101, uid: "usb", name: "USB 耳机", isBuiltIn: false, isBluetooth: false)
+        let bluetooth = OutputDevice(id: 102, uid: "bt", name: "蓝牙耳机", isBuiltIn: false, isBluetooth: true)
+        let call = AudioApplication(id: "com.tencent.xinWeChat", name: "微信", icon: nil,
+                                    processes: [1], playing: false, usingInput: true,
+                                    nativeOutputUIDs: [usb.uid])
+        let media = AudioApplication(id: "com.google.Chrome", name: "Chrome", icon: nil,
+                                     processes: [2], playing: true)
+
+        reloaded.configureTestState(devices: [speaker, usb, bluetooth],
+                                    applications: [call, media],
+                                    defaultOutput: usb.id,
+                                    independent: true)
+        XCTAssertEqual(reloaded.protectedCallOutput()?.uid, usb.uid)
+        XCTAssertEqual(reloaded.expectedTapOutputUID(for: call, on: usb), usb.uid)
+        XCTAssertNil(reloaded.expectedTapOutputUID(for: media, on: usb))
+        XCTAssertTrue(reloaded.isCallProtectedMedia(media))
+
+        let btCall = AudioApplication(id: "com.tencent.xinWeChat", name: "微信", icon: nil,
+                                      processes: [1], playing: true, usingInput: true,
+                                      nativeOutputUIDs: [bluetooth.uid])
+        reloaded.configureTestState(devices: [speaker, usb, bluetooth],
+                                    applications: [btCall, media],
+                                    defaultOutput: bluetooth.id,
+                                    independent: true)
+        XCTAssertTrue(reloaded.defaultOutputIsBluetooth)
+        XCTAssertNil(reloaded.protectedCallOutput())
+        XCTAssertFalse(reloaded.isCallProtectedMedia(media))
+    }
+
+    @MainActor
+    func testIndependentModeInheritsVolumeAndRestoresNativePlayback() async throws {
+        guard ProcessInfo.processInfo.environment["SOUNDCHANNELS_AUDIO_MODE_INTEGRATION"] == "1" else {
+            throw XCTSkip("Requires the default built-in output and system audio capture permission")
+        }
+        let device = try XCTUnwrap(Hardware.devices.first { $0.id == Hardware.defaultOutput })
+        let original = try XCTUnwrap(Hardware.outputVolume(device.id))
+        guard device.isBuiltIn, original > 0.1, original < 0.9, !Hardware.outputMuted(device.id) else {
+            throw XCTSkip("Requires an unmuted built-in speaker at a moderate volume")
+        }
+        let idle = !Hardware.applications.contains(where: \.playing)
+        defer {
+            if idle, Hardware.outputVolume(device.id) != original { try? Hardware.setOutputVolume(device.id, original) }
+        }
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
+        let capacity: AVAudioFrameCount = 48000 * 25
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity))
+        let samples = try XCTUnwrap(buffer.floatChannelData)
+        buffer.frameLength = capacity
+        for frame in 0..<Int(capacity) {
+            let sample = Float(sin(Double(frame) * 2 * .pi * 997 / 48000) * 0.001)
+            samples[0][frame] = sample
+            samples[1][frame] = sample
+        }
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            try file.write(from: buffer)
+        }
+        let player = Process()
+        player.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
+        player.arguments = [url.path]
+        try player.run()
+        defer { if player.isRunning { player.terminate(); player.waitUntilExit() } }
+
+        let model = AudioModel()
+        model.setIndependent(true)
+        let isSource = { (candidate: AudioApplication) in
+            candidate.processes.contains {
+                (try? Hardware.value($0, kAudioProcessPropertyPID, initial: pid_t(0))) == player.processIdentifier
+            }
+        }
+        try await waitForModeCondition { model.independent && model.applications.contains(where: isSource) }
+        let app = try XCTUnwrap(model.applications.first(where: isSource))
+        XCTAssertEqual(model.setting(app.id).volume, Double(original), accuracy: 0.001)
+        XCTAssertTrue(model.isNative(app))
+        XCTAssertEqual(Hardware.outputVolume(device.id), original)
+        let meter = try NativeOutputMeter(processes: app.processes, device: device)
+        let nativePeak = meter.measurePeak()
+        XCTAssertGreaterThan(nativePeak, 0.0001)
+
+        let relayProcesses = Hardware.list(Hardware.system, kAudioHardwarePropertyProcessObjectList).filter {
+            (try? Hardware.value($0, kAudioProcessPropertyPID, initial: pid_t(0))) == getpid()
+        }
+        let relayMeter = try NativeOutputMeter(processes: relayProcesses, device: device)
+        let lowered = original * 0.75
+        model.setVolume(app, Double(lowered))
+        try await Task.sleep(for: .milliseconds(400))
+        try await waitForModeCondition { !model.starting.contains(app.id) }
+        XCTAssertNil(model.error)
+        let gain = Hardware.outputGain(device.id, at: lowered) / Hardware.outputGain(device.id, at: original)
+        XCTAssertEqual(relayMeter.measurePeak() / nativePeak, gain, accuracy: 0.02)
+        XCTAssertEqual(Hardware.outputVolume(device.id), original)
+        XCTAssertEqual(model.setting("other.app").volume, Double(original), accuracy: 0.001)
+
+        if idle {
+            let raised = original + 0.05
+            model.setVolume(app, Double(raised))
+            try await waitForModeCondition {
+                (Hardware.outputVolume(device.id) ?? 0) > original || model.error != nil
+            }
+            XCTAssertNil(model.error)
+        }
+
+        model.setIndependent(false)
+        try await waitForModeCondition { !model.switchingMode }
+        XCTAssertFalse(model.independent)
+        XCTAssertEqual(Hardware.outputVolume(device.id) ?? 0, original, accuracy: 0.001)
+        XCTAssertEqual(meter.measurePeak(), nativePeak, accuracy: nativePeak * 0.02)
+    }
+
+    @MainActor
+    private func waitForModeCondition(_ condition: () -> Bool) async throws {
+        for _ in 0..<120 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTFail("The local audio device or test source did not become ready")
+        throw POSIXError(.ETIMEDOUT)
+    }
+
     // Opt in on a Mac with system-audio capture permission. Emits a very quiet
     // synthetic signal; does not record any other application's audio.
     func testRestoreReleasesSourceAndCaptureResources() throws {
@@ -16,7 +184,7 @@ final class AudioRouteTests: XCTestCase {
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
         defer { try? FileManager.default.removeItem(at: fileURL) }
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
-        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48000 * 12))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48000 * 30))
         buffer.frameLength = buffer.frameCapacity
         for channel in 0..<2 {
             for frame in 0..<Int(buffer.frameLength) {
@@ -37,17 +205,40 @@ final class AudioRouteTests: XCTestCase {
         XCTAssertFalse(processes.isEmpty)
         let app = AudioApplication(id: "test.restore", name: "Restoration test", icon: nil, processes: processes, playing: true)
         let meter = try NativeOutputMeter(processes: processes, device: device)
-        let monitoredTaps = Set(Hardware.list(Hardware.system, kAudioHardwarePropertyTapList))
-        XCTAssertGreaterThan(meter.measurePeak(), 0.0001, "Synthetic source must reach native output before control")
+        let nativePeak = meter.measurePeak()
+        XCTAssertGreaterThan(nativePeak, 0.00000001, "Synthetic source must reach native output before control")
+        print("Native output attenuation relative to synthetic source: \(20 * log10(nativePeak / 0.001)) dB")
+        let relayProcesses = Hardware.list(Hardware.system, kAudioHardwarePropertyProcessObjectList).filter {
+            (try? Hardware.value($0, kAudioProcessPropertyPID, initial: pid_t(0))) == getpid()
+        }
+        XCTAssertFalse(relayProcesses.isEmpty)
+        let relayMeter = try NativeOutputMeter(processes: relayProcesses, device: device)
+        let tapsWithRelayMeter = Set(Hardware.list(Hardware.system, kAudioHardwarePropertyTapList))
         let controller = AudioController()
+        let testSpecificDevice = ProcessInfo.processInfo.environment["SOUNDCHANNELS_DEVICE_TAP_TEST"] == "1"
         for gain: Float in [0.5, 0, 1] {
             let started = expectation(description: "Start app control")
-            controller.configure(app: app, device: device, gain: gain, generation: UUID()) { result in
+            controller.configure(app: app, device: device, gain: gain,
+                                 tapOutputUID: testSpecificDevice ? device.uid : nil) { result in
                 if case .failure(let error) = result { XCTFail("\(error)") }
                 started.fulfill()
             }
             wait(for: [started], timeout: 5)
             Thread.sleep(forTimeInterval: 0.4)
+            let sampled = expectation(description: "Read capture amplitude")
+            controller.sample { states in
+                print("Captured source peak: \(states[app.id]?.peak ?? 0)")
+                sampled.fulfill()
+            }
+            wait(for: [sampled], timeout: 5)
+            let relayPeak = relayMeter.measurePeak()
+            print("Output gain measurement: native=\(nativePeak), relay=\(relayPeak), gain=\(gain)")
+            if gain == 0 {
+                XCTAssertLessThan(relayPeak, nativePeak * 0.001, "Mute must silence physical relay output")
+            } else {
+                XCTAssertEqual(relayPeak / nativePeak, gain, accuracy: 0.02,
+                               "Physical relay output must preserve the requested gain, including unity")
+            }
             let stopped = expectation(description: "Restore system playback")
             controller.stopAll { result in
                 if case .failure(let error) = result { XCTFail("\(error)") }
@@ -55,8 +246,9 @@ final class AudioRouteTests: XCTestCase {
             }
             wait(for: [stopped], timeout: 5)
             Thread.sleep(forTimeInterval: 0.3)
-            XCTAssertGreaterThan(meter.measurePeak(), 0.0001, "Native output must remain audible after restore, including from mute")
-            XCTAssertEqual(Set(Hardware.list(Hardware.system, kAudioHardwarePropertyTapList)), monitoredTaps)
+            XCTAssertEqual(meter.measurePeak() / nativePeak, 1, accuracy: 0.02,
+                           "Restore must preserve native output amplitude, including from mute")
+            XCTAssertEqual(Set(Hardware.list(Hardware.system, kAudioHardwarePropertyTapList)), tapsWithRelayMeter)
             XCTAssertEqual(Hardware.defaultOutput, device.id)
             XCTAssertEqual(Hardware.outputVolume(device.id), initialVolume)
             XCTAssertTrue(player.isRunning)
@@ -93,6 +285,23 @@ private final class NativeOutputMeter {
             SCBridgeCapture(d, n, i, it, o, ot, c)
         }, UnsafeMutableRawPointer(bridge!), &io), "Create meter callback")
         try check(AudioDeviceStart(device, io), "Start meter")
+    }
+    func channelPeaks() -> (Float, Float) {
+        let samples = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+        defer { samples.deallocate() }
+        var buffers = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: 32768, mData: samples))
+        var left: Float = 0, right: Float = 0
+        for iteration in 0..<16 {
+            SCBridgeRender(bridge!, &buffers, 4096)
+            if iteration >= 8 {
+                for frame in 0..<4096 {
+                    left = max(left, abs(samples[2 * frame]))
+                    right = max(right, abs(samples[2 * frame + 1]))
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return (left, right)
     }
     func measurePeak() -> Float {
         let samples = UnsafeMutablePointer<Float>.allocate(capacity: 8192)

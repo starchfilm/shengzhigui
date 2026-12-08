@@ -4,6 +4,7 @@
 
 typedef struct SCBridge SCBridge;
 SCBridge *SCBridgeCreate(double inputRate, double outputRate);
+bool SCBridgeSetOutputRate(SCBridge *bridge, double outputRate);
 void SCBridgeDestroy(SCBridge *bridge);
 void SCBridgeSetGain(SCBridge *bridge, float gain);
 unsigned long long SCBridgeReceived(SCBridge *bridge);

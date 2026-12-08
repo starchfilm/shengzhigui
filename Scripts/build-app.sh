@@ -21,9 +21,21 @@ else
     exit 1
 fi
 mkdir -p "$APP/Contents/Resources"
-cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp LICENSE "$APP/Contents/Resources/LICENSE"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+if task_sdk=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null) && (( ${task_sdk%%.*} >= 26 )); then
+    task_icons=$(mktemp -d "${TMPDIR:-/tmp/}shengzhigui-assets.XXXXXX")
+    trap 'rm -rf "$task_icons"' EXIT
+    task_minimum=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' Resources/Info.plist)
+    xcrun actool Resources/AppIcon.icon --compile "$task_icons" --platform macosx \
+        --minimum-deployment-target "$task_minimum" --app-icon AppIcon \
+        --output-partial-info-plist "$task_icons/IconInfo.plist"
+    cp "$task_icons/Assets.car" "$task_icons/AppIcon.icns" "$APP/Contents/Resources/"
+    plutil -insert CFBundleIconName -string AppIcon "$APP/Contents/Info.plist"
+else
+    rm -f "$APP/Contents/Resources/Assets.car"
+    cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+fi
 codesign --force --sign - --identifier com.starchfilm.SoundChannels "$APP"
 codesign --verify --strict "$APP"
 echo "$APP"

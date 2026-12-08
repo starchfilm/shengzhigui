@@ -1,0 +1,17 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.98,0.99,1.0,1.0",
+      "srgb:0.84,0.91,0.99,1.0"
+    ]
+  },
+  "groups": [
+    {
+      "layers": [
+        { "image-name": "Wave.svg", "name": "Wave" }
+      ],
+      "specular": true
+    }
+  ],
+  "supported-platforms": { "squares": "shared" }
+}

@@ -94,6 +94,40 @@ final class AudioBridgeTests: XCTestCase {
         }
     }
 
+    func testDynamicOutputRateSwitchPreservesHighFrequenciesAndIsolation() {
+        let inputRate = 48000.0
+        let bridge = SCBridgeCreate(inputRate, 48000)!
+        defer { SCBridgeDestroy(bridge) }
+        var sampleIndex = 0
+        for outputRate in [48000.0, 44100.0, 96000.0, 48000.0] {
+            XCTAssertTrue(SCBridgeSetOutputRate(bridge, outputRate))
+            let inputBlock = Int(inputRate / 100)
+            let outputBlock = Int(outputRate / 100)
+            for frequency in [997.0, 16000.0] {
+                var energy = 0.0, rightEnergy = 0.0, count = 0
+                for block in 0..<180 {
+                    feed(bridge, frames: inputBlock) { i in
+                        let t = Double(sampleIndex + i) / inputRate
+                        return (Float(0.6 * sin(2 * .pi * frequency * t)), 0)
+                    }
+                    sampleIndex += inputBlock
+                    let output = render(bridge, frames: outputBlock)
+                    XCTAssertTrue(output.allSatisfy(\.isFinite))
+                    if block >= 80 {
+                        for i in 0..<outputBlock {
+                            energy += Double(output[i * 2] * output[i * 2])
+                            rightEnergy += Double(output[i * 2 + 1] * output[i * 2 + 1])
+                            count += 1
+                        }
+                    }
+                }
+                let decibels = 20 * log10(sqrt(energy / Double(count)) / (0.6 / sqrt(2)))
+                XCTAssertEqual(decibels, 0, accuracy: 0.05)
+                XCTAssertEqual(rightEnergy, 0)
+            }
+        }
+    }
+
     func testDownsamplingRejectsAboveNyquistTone() {
         let level = toneLevel(inputRate: 48000, outputRate: 24000, frequency: 16000)
         XCTAssertLessThan(level.decibels, -50)
