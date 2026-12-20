@@ -1,6 +1,8 @@
 import XCTest
+import AppKit
 import AVFoundation
 import CoreAudio
+import SwiftUI
 import AudioBridge
 @testable import SoundChannels
 
@@ -78,6 +80,344 @@ final class AudioRouteTests: XCTestCase {
         XCTAssertTrue(reloaded.defaultOutputIsBluetooth)
         XCTAssertNil(reloaded.protectedCallOutput())
         XCTAssertFalse(reloaded.isCallProtectedMedia(media))
+    }
+
+    @MainActor
+    func testDualChannelClassificationAndManualOverride() {
+        let suiteName = "SoundChannelsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let speaker = OutputDevice(id: 100, uid: "speaker", name: "内置扬声器", isBuiltIn: true, isBluetooth: false)
+        let call = AudioApplication(id: "com.tencent.xinWeChat", name: "微信", icon: nil,
+                                    processes: [1], playing: true, usingInput: true,
+                                    nativeOutputUIDs: [speaker.uid])
+        let media = AudioApplication(id: "com.google.Chrome", name: "Chrome", icon: nil,
+                                     processes: [2], playing: true)
+        let listenOnlyMeeting = AudioApplication(id: "com.tencent.meeting", name: "腾讯会议", icon: nil,
+                                                 processes: [3], playing: true, usingInput: false)
+
+        let model = AudioModel(defaults: defaults, startMonitoring: false)
+        model.configureTestState(devices: [speaker],
+                                 applications: [call, media, listenOnlyMeeting],
+                                 defaultOutput: speaker.id,
+                                 mode: .channels,
+                                 initialVolume: 0.6)
+
+        XCTAssertEqual(model.channel(for: call), .call)
+        XCTAssertEqual(model.channel(for: media), .media)
+        XCTAssertEqual(model.channel(for: listenOnlyMeeting), .media)
+        XCTAssertEqual(model.applications(in: .call).map(\.id), [call.id])
+        XCTAssertEqual(model.applications(in: .media).map(\.id), [media.id, listenOnlyMeeting.id])
+
+        model.setChannelVolume(.call, 0.8)
+        model.setChannelVolume(.media, 0.3)
+        model.setChannelMuted(.media)
+        XCTAssertEqual(model.effectiveSetting(for: call).volume, 0.8, accuracy: 0.001)
+        XCTAssertEqual(model.effectiveSetting(for: media).volume, 0.3, accuracy: 0.001)
+        XCTAssertTrue(model.effectiveSetting(for: media).muted)
+        XCTAssertEqual(model.effectiveSetting(for: listenOnlyMeeting).effectiveVolume, 0, accuracy: 0.001)
+
+        model.setChannelOverride(listenOnlyMeeting, to: .call)
+        XCTAssertEqual(model.channel(for: listenOnlyMeeting), .call)
+        XCTAssertEqual(model.channelOverrides[listenOnlyMeeting.id], .call)
+        XCTAssertEqual(model.effectiveSetting(for: listenOnlyMeeting).volume, 0.8, accuracy: 0.001)
+        XCTAssertFalse(model.effectiveSetting(for: listenOnlyMeeting).muted)
+
+        // Setting back to the automatic channel clears the override entry.
+        model.setChannelOverride(listenOnlyMeeting, to: .media)
+        XCTAssertNil(model.channelOverrides[listenOnlyMeeting.id])
+        XCTAssertEqual(model.channel(for: listenOnlyMeeting), .media)
+
+        model.setChannelOverride(media, to: .call)
+        model.setChannelOverride(call, to: .media)
+        XCTAssertEqual(model.channelOverrides.count, 2)
+        model.clearChannelOverrides()
+        XCTAssertTrue(model.channelOverrides.isEmpty)
+        XCTAssertEqual(model.channel(for: call), .call)
+        XCTAssertEqual(model.channel(for: media), .media)
+    }
+
+    @MainActor
+    func testDualChannelNativePlaybackAndCallProtection() {
+        let suiteName = "SoundChannelsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let speaker = OutputDevice(id: 100, uid: "speaker", name: "内置扬声器", isBuiltIn: true, isBluetooth: false)
+        let usb = OutputDevice(id: 101, uid: "usb", name: "USB 耳机", isBuiltIn: false, isBluetooth: false)
+        let call = AudioApplication(id: "com.tencent.xinWeChat", name: "微信", icon: nil,
+                                    processes: [1], playing: false, usingInput: true,
+                                    nativeOutputUIDs: [speaker.uid])
+        let media = AudioApplication(id: "com.google.Chrome", name: "Chrome", icon: nil,
+                                     processes: [2], playing: true)
+        let manualCallApp = AudioApplication(id: "com.tencent.meeting", name: "腾讯会议", icon: nil,
+                                             processes: [3], playing: true, usingInput: false)
+
+        let model = AudioModel(defaults: defaults, startMonitoring: false)
+        model.setCallProtection(true)
+        model.configureTestState(devices: [speaker, usb],
+                                 applications: [call, media, manualCallApp],
+                                 defaultOutput: speaker.id,
+                                 mode: .channels,
+                                 initialVolume: 0.5)
+
+        XCTAssertTrue(model.isNative(call))
+        XCTAssertTrue(model.isNative(media))
+        XCTAssertEqual(model.protectedCallOutput()?.uid, speaker.uid)
+        XCTAssertTrue(model.isCallProtectedMedia(media))
+
+        model.setChannelVolume(.media, 0.25)
+        XCTAssertTrue(model.isNative(call))
+        XCTAssertFalse(model.isNative(media))
+
+        // Raising the call channel keeps a real mic call native, but not a manually-assigned non-mic app.
+        model.setChannelOverride(manualCallApp, to: .call)
+        model.setChannelVolume(.call, 0.9)
+        XCTAssertTrue(model.isNative(call))
+        XCTAssertFalse(model.isNative(manualCallApp))
+
+        model.setChannelMuted(.media)
+        XCTAssertEqual(model.effectiveSetting(for: media).effectiveVolume, 0, accuracy: 0.001)
+        XCTAssertFalse(model.isNative(media))
+
+        // Routing media to a different output bypasses call protection on the default output.
+        model.setChannelOutput(.media, usb.uid)
+        XCTAssertFalse(model.isCallProtectedMedia(media))
+    }
+
+    @MainActor
+    func testModeTransitionFromChannelsToPerAppPreservesActiveLevels() {
+        let suiteName = "SoundChannelsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let speaker = OutputDevice(id: 100, uid: "speaker", name: "内置扬声器", isBuiltIn: true, isBluetooth: false)
+        let call = AudioApplication(id: "com.tencent.xinWeChat", name: "微信", icon: nil,
+                                    processes: [1], playing: true, usingInput: true,
+                                    nativeOutputUIDs: [speaker.uid])
+        let media = AudioApplication(id: "com.google.Chrome", name: "Chrome", icon: nil,
+                                     processes: [2], playing: true)
+
+        let model = AudioModel(defaults: defaults, startMonitoring: false)
+        model.configureTestState(devices: [speaker],
+                                 applications: [call, media],
+                                 defaultOutput: speaker.id,
+                                 mode: .channels,
+                                 initialVolume: 0.5)
+
+        model.setChannelVolume(.media, 0.2)
+        model.setChannelMuted(.media)
+        model.setMode(.perApp)
+
+        XCTAssertEqual(model.mode, .perApp)
+        // Untouched call stays at the baseline native setting.
+        XCTAssertTrue(model.isNative(call))
+        XCTAssertEqual(model.setting(call.id).volume, 0.5, accuracy: 0.001)
+        // Customized media carries over its volume and mute state.
+        XCTAssertFalse(model.isNative(media))
+        XCTAssertEqual(model.setting(media.id).volume, 0.2, accuracy: 0.001)
+        XCTAssertTrue(model.setting(media.id).muted)
+
+        // Switching back to channels restores channel control.
+        model.setMode(.channels)
+        XCTAssertEqual(model.mode, .channels)
+        XCTAssertEqual(model.effectiveSetting(for: media).volume, 0.2, accuracy: 0.001)
+        XCTAssertTrue(model.effectiveSetting(for: media).muted)
+        XCTAssertEqual(model.effectiveSetting(for: call).volume, 0.5, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testControlModeTitlesAndLocalization() {
+        XCTAssertEqual(ControlMode.global.title, "全局")
+        XCTAssertEqual(ControlMode.channels.title, "标准")
+        XCTAssertEqual(ControlMode.perApp.title, "高级")
+
+        let zh = AppStrings(language: .zhHans)
+        XCTAssertEqual(zh.modeTitle(.global), "全局")
+        XCTAssertEqual(zh.modeTitle(.channels), "标准")
+        XCTAssertEqual(zh.modeTitle(.perApp), "高级")
+        XCTAssertEqual(zh.channelTitle(.call), "通话")
+        XCTAssertEqual(zh.channelTitle(.media), "媒体")
+
+        let en = AppStrings(language: .en)
+        XCTAssertEqual(en.modeTitle(.global), "Global")
+        XCTAssertEqual(en.modeTitle(.channels), "Standard")
+        XCTAssertEqual(en.modeTitle(.perApp), "Advanced")
+        XCTAssertEqual(en.channelTitle(.call), "Call")
+        XCTAssertEqual(en.channelTitle(.media), "Media")
+    }
+
+    @MainActor
+    func testPreferencesPersistenceStartupModeAndReset() {
+        let suiteName = "SoundChannelsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = AppPreferences(defaults: defaults, applySystemEffects: false)
+        XCTAssertEqual(prefs.language, .system)
+        XCTAssertEqual(prefs.appearance, .system)
+        XCTAssertEqual(prefs.skin, .classicBlue)
+        XCTAssertEqual(prefs.menuBarIcon, .speaker)
+        XCTAssertFalse(prefs.showMenuBarVolume)
+        XCTAssertEqual(prefs.startupMode, .global)
+        XCTAssertTrue(prefs.showOutputPicker)
+        XCTAssertEqual(prefs.initialControlMode, .global)
+
+        prefs.setLanguage(.en)
+        prefs.setAppearance(.dark)
+        prefs.setSkin(.auroraTeal)
+        prefs.setMenuBarIcon(.waveform)
+        prefs.setShowMenuBarVolume(true)
+        prefs.setShowOutputPicker(false)
+        prefs.setStartupMode(.standard)
+        XCTAssertEqual(prefs.initialControlMode, .channels)
+
+        prefs.recordUserSelectedMode(.perApp)
+        prefs.setStartupMode(.rememberLast)
+        XCTAssertEqual(prefs.initialControlMode, .perApp)
+
+        let reloaded = AppPreferences(defaults: defaults, applySystemEffects: false)
+        XCTAssertEqual(reloaded.language, .en)
+        XCTAssertEqual(reloaded.appearance, .dark)
+        XCTAssertEqual(reloaded.skin, .auroraTeal)
+        XCTAssertEqual(reloaded.menuBarIcon, .waveform)
+        XCTAssertTrue(reloaded.showMenuBarVolume)
+        XCTAssertFalse(reloaded.showOutputPicker)
+        XCTAssertEqual(reloaded.startupMode, .rememberLast)
+        XCTAssertEqual(reloaded.lastSelectedMode, .perApp)
+        XCTAssertEqual(reloaded.initialControlMode, .perApp)
+
+        reloaded.resetToDefaults()
+        XCTAssertEqual(reloaded.language, .system)
+        XCTAssertEqual(reloaded.appearance, .system)
+        XCTAssertEqual(reloaded.skin, .classicBlue)
+        XCTAssertEqual(reloaded.menuBarIcon, .speaker)
+        XCTAssertFalse(reloaded.showMenuBarVolume)
+        XCTAssertTrue(reloaded.showOutputPicker)
+        XCTAssertEqual(reloaded.startupMode, .global)
+        XCTAssertEqual(reloaded.lastSelectedMode, .global)
+        XCTAssertEqual(reloaded.initialControlMode, .global)
+    }
+
+    @MainActor
+    func testMenuBarVolumeReflectsActiveMode() {
+        let suiteName = "SoundChannelsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let speaker = OutputDevice(id: 100, uid: "speaker", name: "内置扬声器", isBuiltIn: true, isBluetooth: false)
+        let model = AudioModel(defaults: defaults, startMonitoring: false)
+        model.configureTestState(devices: [speaker], applications: [], defaultOutput: speaker.id,
+                                 mode: .channels, initialVolume: 0.6)
+
+        let initial = model.menuBarVolume
+        XCTAssertEqual(initial.level ?? -1, 0.6, accuracy: 0.001)
+        XCTAssertFalse(initial.muted)
+
+        model.setChannelVolume(.media, 0.25)
+        let lowered = model.menuBarVolume
+        XCTAssertEqual(lowered.level ?? -1, 0.25, accuracy: 0.001)
+        XCTAssertFalse(lowered.muted)
+
+        model.setChannelMuted(.media)
+        let muted = model.menuBarVolume
+        XCTAssertEqual(muted.level ?? -1, 0, accuracy: 0.001)
+        XCTAssertTrue(muted.muted)
+    }
+
+    @MainActor
+    func testPinnedStateResetsAndMasterMuteGuardsUnavailableDevice() {
+        let suiteName = "SoundChannelsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = AppPreferences(defaults: defaults, applySystemEffects: false)
+        XCTAssertFalse(prefs.isPinned)
+        prefs.isPinned = true
+        prefs.resetToDefaults()
+        XCTAssertFalse(prefs.isPinned)
+
+        // Pin state is transient and must not persist across reloads.
+        prefs.isPinned = true
+        let reloaded = AppPreferences(defaults: defaults, applySystemEffects: false)
+        XCTAssertFalse(reloaded.isPinned)
+
+        let model = AudioModel(defaults: defaults, startMonitoring: false)
+        model.toggleMasterMute()
+        XCTAssertEqual(model.masterVolume, 1, accuracy: 0.001)
+        XCTAssertNil(model.error)
+    }
+
+    @MainActor
+    func testInteractiveModeSwitchIsImmediateAndPreservesAppList() {
+        let suiteName = "SoundChannelsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let speaker = OutputDevice(id: 100, uid: "speaker", name: "内置扬声器", isBuiltIn: true, isBluetooth: false)
+        let media = AudioApplication(id: "com.google.Chrome", name: "Chrome", icon: nil,
+                                     processes: [2], playing: true)
+        let model = AudioModel(defaults: defaults, startMonitoring: false)
+        model.configureTestState(devices: [speaker], applications: [media], defaultOutput: speaker.id,
+                                 mode: .global, initialVolume: 0.5)
+
+        model.setMode(.channels)
+        XCTAssertEqual(model.mode, .channels)
+        XCTAssertEqual(model.displayedMode, .channels)
+        XCTAssertFalse(model.switchingMode)
+        XCTAssertFalse(model.showSwitchingIndicator)
+        XCTAssertEqual(model.applications.map(\.id), [media.id])
+
+        model.setMode(.perApp)
+        XCTAssertEqual(model.mode, .perApp)
+        XCTAssertEqual(model.displayedMode, .perApp)
+        XCTAssertFalse(model.switchingMode)
+        XCTAssertFalse(model.showSwitchingIndicator)
+        XCTAssertEqual(model.applications.map(\.id), [media.id])
+    }
+
+    @MainActor
+    func testMixerPanelMeasuresValidHeightsAcrossAllModes() {
+        let suiteName = "SoundChannelsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let speaker = OutputDevice(id: 100, uid: "speaker", name: "内置扬声器", isBuiltIn: true, isBluetooth: false)
+        let apps = [
+            AudioApplication(id: "com.tencent.xinWeChat", name: "微信", icon: nil, processes: [1], playing: true, usingInput: true, nativeOutputUIDs: [speaker.uid]),
+            AudioApplication(id: "com.google.Chrome", name: "Chrome", icon: nil, processes: [2], playing: true),
+            AudioApplication(id: "com.netease.163music", name: "网易云音乐", icon: nil, processes: [3], playing: false),
+            AudioApplication(id: "com.apple.Music", name: "音乐", icon: nil, processes: [4], playing: false),
+            AudioApplication(id: "com.google.antigravity", name: "Antigravity", icon: nil, processes: [5], playing: false)
+        ]
+
+        let prefs = AppPreferences(defaults: defaults, applySystemEffects: false)
+        let model = AudioModel(defaults: defaults, startMonitoring: false)
+        model.configureTestState(devices: [speaker], applications: apps, defaultOutput: speaker.id,
+                                 mode: .global, initialVolume: 0.5)
+
+        let hosting = NSHostingView(rootView: MixerPanelView(model: model, preferences: prefs))
+
+        func measureHeight() -> CGFloat {
+            hosting.layoutSubtreeIfNeeded()
+            return hosting.fittingSize.height
+        }
+
+        let globalHeight = measureHeight()
+        XCTAssertTrue((170...280).contains(globalHeight), "Unexpected global height: \(globalHeight)")
+
+        model.setMode(.channels)
+        let standardHeight = measureHeight()
+        XCTAssertTrue((360...600).contains(standardHeight), "Unexpected standard height: \(standardHeight)")
+
+        model.setMode(.perApp)
+        let advancedHeight = measureHeight()
+        XCTAssertTrue((460...650).contains(advancedHeight), "Unexpected advanced (5 apps) height: \(advancedHeight)")
+
+        prefs.showingSettings = true
+        let settingsHeight = measureHeight()
+        XCTAssertTrue((460...700).contains(settingsHeight), "Unexpected settings height: \(settingsHeight)")
     }
 
     @MainActor

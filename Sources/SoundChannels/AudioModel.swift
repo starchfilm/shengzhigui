@@ -2,6 +2,57 @@ import AppKit
 import Combine
 import CoreAudio
 
+enum ControlMode: String, CaseIterable, Identifiable {
+    case global
+    case channels
+    case perApp
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .global: "全局"
+        case .channels: "标准"
+        case .perApp: "高级"
+        }
+    }
+}
+
+enum AudioChannel: String, CaseIterable, Identifiable {
+    case call
+    case media
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .call: "通话"
+        case .media: "媒体"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .call: "phone.fill"
+        case .media: "music.note"
+        }
+    }
+
+    var emptyDescription: String {
+        switch self {
+        case .call: "当前无活跃通话"
+        case .media: "暂无媒体应用"
+        }
+    }
+
+    var opposite: AudioChannel {
+        switch self {
+        case .call: .media
+        case .media: .call
+        }
+    }
+}
+
 struct AppSetting {
     static let volumeTolerance = 0.005
 
@@ -24,7 +75,11 @@ struct AppSetting {
     @Published private(set) var devices: [OutputDevice] = []
     @Published private(set) var applications: [AudioApplication] = []
     @Published private(set) var defaultOutput: AudioObjectID = 0
-    @Published private(set) var independent = false
+    @Published private(set) var mode: ControlMode = .global
+    @Published private(set) var pendingMode: ControlMode?
+    @Published private(set) var showSwitchingIndicator = false
+    var displayedMode: ControlMode { pendingMode ?? mode }
+    var independent: Bool { mode != .global }
     @Published private(set) var callProtection: Bool
     @Published private(set) var defaultOutputIsBluetooth = false
     @Published private(set) var switchingMode = false
@@ -35,14 +90,18 @@ struct AppSetting {
     @Published private(set) var usesMicrophone = false
     @Published private(set) var masterVolume: Double = 1
     @Published private(set) var masterVolumeAvailable = false
+    @Published private(set) var currentDeviceVolume: Double?
     @Published var error: String?
     var adjustingMasterVolume = false
 
     @Published private var settings: [String: AppSetting] = [:]
+    @Published private var channelSettings: [AudioChannel: AppSetting] = [:]
+    @Published private(set) var channelOverrides: [String: AudioChannel] = [:]
     private let defaults: UserDefaults
     private var terminating = false
     private var initialVolume: Double = 1
     private var initialOutputID: AudioObjectID = 0
+    private var preMuteMasterVolume: Double = 0.5
     private var outputBaselines: [String: Float] = [:]
     private var failedProcesses: [String: [AudioObjectID]] = [:]
     private var routeStates: [String: RouteSnapshot] = [:]
@@ -50,6 +109,7 @@ struct AppSetting {
     private let hardwareQueue = DispatchQueue(label: "com.starchfilm.SoundChannels.hardware", qos: .userInitiated)
     private var refreshing = false
     private var pendingMix: DispatchWorkItem?
+    private var switchingIndicatorWork: DispatchWorkItem?
     private var timer: Timer?
 
     init(defaults: UserDefaults = .standard, startMonitoring: Bool = true) {
@@ -65,15 +125,40 @@ struct AppSetting {
 
     func configureTestState(devices: [OutputDevice], applications: [AudioApplication],
                             defaultOutput: AudioObjectID, independent: Bool = true) {
+        configureTestState(devices: devices, applications: applications,
+                           defaultOutput: defaultOutput, mode: independent ? .perApp : .global)
+    }
+
+    func configureTestState(devices: [OutputDevice], applications: [AudioApplication],
+                            defaultOutput: AudioObjectID, mode: ControlMode,
+                            initialVolume: Double = 1) {
         self.devices = devices
         self.applications = applications
         self.defaultOutput = defaultOutput
-        self.independent = independent
+        self.mode = mode
+        self.initialVolume = initialVolume
+        self.initialOutputID = defaultOutput
         self.usesMicrophone = applications.contains(where: \.isCallActive)
         self.defaultOutputIsBluetooth = devices.first(where: { $0.id == defaultOutput })?.isBluetooth ?? false
     }
 
     func setting(_ id: String) -> AppSetting { settings[id] ?? AppSetting(volume: initialVolume) }
+
+    func channelSetting(_ channel: AudioChannel) -> AppSetting {
+        channelSettings[channel] ?? AppSetting(volume: initialVolume)
+    }
+
+    func channel(for app: AudioApplication) -> AudioChannel {
+        channelOverrides[app.id] ?? (app.isCallActive ? .call : .media)
+    }
+
+    func applications(in channel: AudioChannel) -> [AudioApplication] {
+        applications.filter { self.channel(for: $0) == channel }
+    }
+
+    func effectiveSetting(for app: AudioApplication) -> AppSetting {
+        mode == .channels ? channelSetting(channel(for: app)) : setting(app.id)
+    }
 
     func refresh() {
         guard !refreshing, !terminating else { return }
@@ -92,6 +177,8 @@ struct AppSetting {
                 if self.devices != devices { self.devices = devices }
                 self.defaultOutput = output
                 self.defaultOutputIsBluetooth = devices.first(where: { $0.id == output })?.isBluetooth ?? false
+                let currentVolume = devices.first { $0.id == output }.flatMap { volumes[$0.uid] }.map(Double.init)
+                if self.currentDeviceVolume != currentVolume { self.currentDeviceVolume = currentVolume }
                 if !self.independent, !self.adjustingMasterVolume {
                     let volume = devices.first { $0.id == output }.flatMap { volumes[$0.uid] }
                     self.masterVolumeAvailable = volume != nil
@@ -111,6 +198,10 @@ struct AppSetting {
                         self.setting($0.id).keepsNativePlayback(initialVolume: self.initialVolume, duringCall: false)
                     }
                     for app in inherited { self.settings.removeValue(forKey: app.id) }
+                    for channel in AudioChannel.allCases where
+                        self.channelSetting(channel).keepsNativePlayback(initialVolume: self.initialVolume, duringCall: false) {
+                        self.channelSettings.removeValue(forKey: channel)
+                    }
                     self.initialOutputID = output
                     self.initialVolume = Double(nextVolume)
                 }
@@ -147,28 +238,96 @@ struct AppSetting {
     }
 
     func setIndependent(_ enabled: Bool) {
-        guard enabled != independent, !switchingMode, !changingOutput, !terminating else { return }
-        switchingMode = true
+        setMode(enabled ? .perApp : .global)
+    }
+
+    func setMode(_ target: ControlMode) {
+        guard target != mode, !switchingMode, !changingOutput, !terminating else { return }
         error = nil
-        if enabled {
-            hardwareQueue.async {
-                let device = Hardware.defaultOutput
-                let volume = Hardware.outputVolume(device)
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.terminating else { return }
-                    self.initialVolume = Double(volume ?? 1)
-                    self.initialOutputID = device
-                    if let uid = self.devices.first(where: { $0.id == device })?.uid, let volume {
-                        self.outputBaselines[uid] = volume
+        switch (mode, target) {
+        case (.global, .channels), (.global, .perApp):
+            if defaultOutput != 0 {
+                initialOutputID = defaultOutput
+                let baseline = currentDeviceVolume ?? (masterVolumeAvailable ? masterVolume : 1)
+                initialVolume = baseline
+                if let uid = devices.first(where: { $0.id == defaultOutput })?.uid,
+                   outputBaselines[uid] == nil {
+                    outputBaselines[uid] = Float(baseline)
+                }
+                pendingMode = nil
+                mode = target
+                refresh()
+            } else {
+                switchingMode = true
+                pendingMode = target
+                scheduleSwitchingIndicator()
+                hardwareQueue.async {
+                    let device = Hardware.defaultOutput
+                    let volume = Hardware.outputVolume(device)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, !self.terminating else { return }
+                        self.cancelSwitchingIndicator()
+                        self.initialVolume = Double(volume ?? 1)
+                        self.initialOutputID = device
+                        if let uid = self.devices.first(where: { $0.id == device })?.uid, let volume {
+                            self.outputBaselines[uid] = volume
+                        }
+                        self.pendingMode = nil
+                        self.mode = target
+                        self.switchingMode = false
+                        self.refresh()
                     }
-                    self.independent = true
-                    self.switchingMode = false
-                    self.refresh()
                 }
             }
-        } else {
+        case (_, .global):
+            if routeStates.isEmpty, let currentDeviceVolume {
+                masterVolume = currentDeviceVolume
+                masterVolumeAvailable = true
+            }
+            pendingMode = .global
+            switchingMode = true
+            scheduleSwitchingIndicator()
             restoreGlobal()
+        case (.channels, .perApp):
+            var nextSettings: [String: AppSetting] = [:]
+            for app in applications {
+                let active = channelSetting(channel(for: app))
+                if !active.keepsNativePlayback(initialVolume: initialVolume, duringCall: false) {
+                    nextSettings[app.id] = active
+                }
+            }
+            settings = nextSettings
+            pendingMix?.cancel()
+            pendingMix = nil
+            pendingMode = nil
+            mode = .perApp
+            reconcileRoutes()
+        case (.perApp, .channels):
+            pendingMix?.cancel()
+            pendingMix = nil
+            pendingMode = nil
+            mode = .channels
+            reconcileRoutes()
+        default:
+            break
         }
+    }
+
+    private func scheduleSwitchingIndicator() {
+        switchingIndicatorWork?.cancel()
+        showSwitchingIndicator = false
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.switchingMode else { return }
+            self.showSwitchingIndicator = true
+        }
+        switchingIndicatorWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    }
+
+    private func cancelSwitchingIndicator() {
+        switchingIndicatorWork?.cancel()
+        switchingIndicatorWork = nil
+        showSwitchingIndicator = false
     }
 
     func setCallProtection(_ enabled: Bool) {
@@ -217,13 +376,38 @@ struct AppSetting {
         }
     }
 
+    var menuBarVolume: (level: Double?, muted: Bool) {
+        switch mode {
+        case .global:
+            (masterVolumeAvailable ? masterVolume : nil, masterVolumeAvailable && masterVolume <= 0.001)
+        case .channels:
+            {
+                let media = channelSetting(.media)
+                return (media.muted ? 0 : media.volume, media.muted || media.volume <= 0.001)
+            }()
+        case .perApp:
+            (currentDeviceVolume, (currentDeviceVolume ?? 1) <= 0.001)
+        }
+    }
+
     func setMasterVolume(_ volume: Double) {
         guard !independent, !switchingMode, !changingOutput, !terminating else { return }
         masterVolume = volume
+        currentDeviceVolume = volume
         let device = defaultOutput
         hardwareQueue.async {
             do { try Hardware.setOutputVolume(device, Float(volume)) }
             catch { DispatchQueue.main.async { self.error = error.localizedDescription } }
+        }
+    }
+
+    func toggleMasterMute() {
+        guard !independent, masterVolumeAvailable, !switchingMode, !changingOutput, !terminating else { return }
+        if masterVolume <= 0.001 {
+            setMasterVolume(preMuteMasterVolume > 0.01 ? preMuteMasterVolume : 0.5)
+        } else {
+            preMuteMasterVolume = masterVolume
+            setMasterVolume(0)
         }
     }
 
@@ -240,11 +424,57 @@ struct AppSetting {
     }
 
     private func updateSetting(_ app: AudioApplication, _ update: (inout AppSetting) -> Void) {
-        guard independent, !switchingMode, !changingOutput, !terminating else { return }
+        guard mode == .perApp, !switchingMode, !changingOutput, !terminating else { return }
         var current = setting(app.id)
         update(&current)
         settings[app.id] = current
         failures.remove(app.id)
+        scheduleReconcile()
+    }
+
+    func setChannelVolume(_ channel: AudioChannel, _ volume: Double) {
+        updateChannelSetting(channel) { $0.volume = volume }
+    }
+
+    func setChannelMuted(_ channel: AudioChannel) {
+        updateChannelSetting(channel) { $0.muted.toggle() }
+    }
+
+    func setChannelOutput(_ channel: AudioChannel, _ uid: String) {
+        updateChannelSetting(channel) { $0.outputUID = uid }
+    }
+
+    private func updateChannelSetting(_ channel: AudioChannel, _ update: (inout AppSetting) -> Void) {
+        guard mode == .channels, !switchingMode, !changingOutput, !terminating else { return }
+        var current = channelSetting(channel)
+        update(&current)
+        channelSettings[channel] = current
+        for app in applications where self.channel(for: app) == channel {
+            failures.remove(app.id)
+        }
+        scheduleReconcile()
+    }
+
+    func setChannelOverride(_ app: AudioApplication, to target: AudioChannel?) {
+        guard mode == .channels, !switchingMode, !changingOutput, !terminating else { return }
+        let automatic: AudioChannel = app.isCallActive ? .call : .media
+        if let target, target != automatic {
+            channelOverrides[app.id] = target
+        } else {
+            channelOverrides.removeValue(forKey: app.id)
+        }
+        failures.remove(app.id)
+        scheduleReconcile()
+    }
+
+    func clearChannelOverrides() {
+        guard mode == .channels, !switchingMode, !changingOutput, !terminating, !channelOverrides.isEmpty else { return }
+        for id in channelOverrides.keys { failures.remove(id) }
+        channelOverrides.removeAll()
+        scheduleReconcile()
+    }
+
+    private func scheduleReconcile() {
         guard pendingMix == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             self?.pendingMix = nil
@@ -255,7 +485,7 @@ struct AppSetting {
     }
 
     func isNative(_ app: AudioApplication) -> Bool {
-        setting(app.id).keepsNativePlayback(initialVolume: initialVolume, duringCall: app.isCallActive)
+        effectiveSetting(for: app).keepsNativePlayback(initialVolume: initialVolume, duringCall: app.isCallActive)
     }
 
     func isCallOnOutput(_ app: AudioApplication, _ output: OutputDevice) -> Bool {
@@ -284,25 +514,41 @@ struct AppSetting {
     }
 
     private func selectedDevice(_ app: AudioApplication) -> OutputDevice? {
-        let uid = setting(app.id).outputUID
+        let uid = effectiveSetting(for: app).outputUID
         return devices.first { uid.isEmpty ? $0.id == defaultOutput : $0.uid == uid }
     }
 
     private var currentLevels: [String: Float] {
-        Dictionary(uniqueKeysWithValues: applications.map { ($0.id, setting($0.id).effectiveVolume) })
+        Dictionary(uniqueKeysWithValues: applications.map { ($0.id, effectiveSetting(for: $0).effectiveVolume) })
     }
 
     private func reconcileRoutes() {
         guard !switchingMode, !changingOutput, !terminating else { return }
+        if mode == .channels {
+            for channel in AudioChannel.allCases {
+                let value = channelSetting(channel)
+                if !value.outputUID.isEmpty, !devices.contains(where: { $0.uid == value.outputUID }) {
+                    var restored = value
+                    restored.outputUID = ""
+                    channelSettings[channel] = restored
+                    for app in applications where self.channel(for: app) == channel {
+                        failures.remove(app.id)
+                    }
+                    error = "\(channel.title)通道的输出设备已断开，已改用默认设备。"
+                }
+            }
+        }
         var groups: [String: [AudioApplication]] = [:]
         for app in applications {
-            let value = setting(app.id)
-            if !value.outputUID.isEmpty, !devices.contains(where: { $0.uid == value.outputUID }) {
-                var restored = value
-                restored.outputUID = ""
-                settings[app.id] = restored
-                failures.remove(app.id)
-                error = "\(app.name)的输出设备已断开，已改用默认设备。"
+            if mode == .perApp {
+                let value = setting(app.id)
+                if !value.outputUID.isEmpty, !devices.contains(where: { $0.uid == value.outputUID }) {
+                    var restored = value
+                    restored.outputUID = ""
+                    settings[app.id] = restored
+                    failures.remove(app.id)
+                    error = "\(app.name)的输出设备已断开，已改用默认设备。"
+                }
             }
             if independent, let output = selectedDevice(app), app.playing || routeStates[app.id] != nil {
                 groups[output.uid, default: []].append(app)
@@ -324,7 +570,9 @@ struct AppSetting {
             let canRaise = independent && aboveBaseline &&
                 output.isBuiltIn && output.id == defaultOutput && !usesMicrophone
             for app in apps where !isNative(app) || canRaise || (trialOutput?.uid == output.uid && !app.isCallActive) {
-                wanted[app.id] = (app, output)
+                if app.playing || routeMatches(app, output) {
+                    wanted[app.id] = (app, output)
+                }
             }
             if canRaise, applications.filter(\.playing).allSatisfy({ app in
                 guard let target = selectedDevice(app) else { return false }
@@ -366,7 +614,7 @@ struct AppSetting {
 
     private func start(_ app: AudioApplication, device: OutputDevice) {
         starting.insert(app.id)
-        controller.configure(app: app, device: device, gain: setting(app.id).effectiveVolume,
+        controller.configure(app: app, device: device, gain: effectiveSetting(for: app).effectiveVolume,
                              followsDeviceScale: true,
                              tapOutputUID: expectedTapOutputUID(for: app, on: device)) { [weak self] result in
             guard let self else { return }
@@ -422,6 +670,8 @@ struct AppSetting {
                 completion?(true)
                 return
             }
+            self.cancelSwitchingIndicator()
+            self.pendingMode = nil
             self.switchingMode = false
             switch result {
             case .success:
@@ -440,16 +690,20 @@ struct AppSetting {
     }
 
     private func clearIndependentState() {
-        independent = false
+        mode = .global
         routeStates.removeAll()
         settings.removeAll()
+        channelSettings.removeAll()
+        channelOverrides.removeAll()
         starting.removeAll()
         failures.removeAll()
         failedProcesses.removeAll()
         limited.removeAll()
         outputBaselines.removeAll()
-        applications.removeAll()
-        usesMicrophone = false
+        if terminating {
+            applications.removeAll()
+            usesMicrophone = false
+        }
     }
 
     func openPrivacy() {

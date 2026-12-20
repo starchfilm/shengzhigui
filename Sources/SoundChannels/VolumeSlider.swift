@@ -5,6 +5,8 @@ import SwiftUI
 /// colour when the panel is not the key window.
 struct VolumeSlider: NSViewRepresentable {
     @Binding var value: Double
+    var accentColor: NSColor = .systemBlue
+    var isMuted = false
     var onEditingChanged: (Bool) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -12,6 +14,8 @@ struct VolumeSlider: NSViewRepresentable {
     func makeNSView(context: Context) -> NSSlider {
         let slider = NSSlider()
         let cell = VolumeSliderCell()
+        cell.accentColor = accentColor
+        cell.isMuted = isMuted
         cell.trackingChanged = { [weak coordinator = context.coordinator] editing in
             coordinator?.parent.onEditingChanged(editing)
         }
@@ -27,6 +31,12 @@ struct VolumeSlider: NSViewRepresentable {
 
     func updateNSView(_ slider: NSSlider, context: Context) {
         context.coordinator.parent = self
+        if let cell = slider.cell as? VolumeSliderCell,
+           cell.accentColor != accentColor || cell.isMuted != isMuted {
+            cell.accentColor = accentColor
+            cell.isMuted = isMuted
+            slider.needsDisplay = true
+        }
         if slider.doubleValue != value { slider.doubleValue = value }
     }
 
@@ -38,16 +48,18 @@ struct VolumeSlider: NSViewRepresentable {
 }
 
 private final class VolumeSliderCell: NSSliderCell {
+    var accentColor: NSColor = .systemBlue
+    var isMuted = false
     var trackingChanged: ((Bool) -> Void)?
 
     override func drawBar(inside rect: NSRect, flipped: Bool) {
-        let track = NSRect(x: rect.minX, y: rect.midY - 2, width: rect.width, height: 4)
-        NSColor.secondaryLabelColor.withAlphaComponent(0.25).setFill()
-        NSBezierPath(roundedRect: track, xRadius: 2, yRadius: 2).fill()
+        let track = NSRect(x: rect.minX, y: rect.midY - 2.5, width: rect.width, height: 5)
+        NSColor.secondaryLabelColor.withAlphaComponent(0.24).setFill()
+        NSBezierPath(roundedRect: track, xRadius: 2.5, yRadius: 2.5).fill()
         let progress = max(0, min(1, (doubleValue - minValue) / max(0.0001, maxValue - minValue)))
         let filled = NSRect(x: track.minX, y: track.minY, width: track.width * progress, height: track.height)
-        NSColor.systemBlue.setFill()
-        NSBezierPath(roundedRect: filled, xRadius: 2, yRadius: 2).fill()
+        (isMuted ? NSColor.secondaryLabelColor.withAlphaComponent(0.38) : accentColor).setFill()
+        NSBezierPath(roundedRect: filled, xRadius: 2.5, yRadius: 2.5).fill()
     }
 
     override func startTracking(at startPoint: NSPoint, in controlView: NSView) -> Bool {
