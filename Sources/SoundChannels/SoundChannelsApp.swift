@@ -225,35 +225,40 @@ private final class FlippedVisualEffectView: NSVisualEffectView {
             }
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.panel?.isVisible == true else { return event }
-            if event.keyCode == 53 {
-                if self.preferences.showingSettings {
-                    self.preferences.showingSettings = false
-                } else {
-                    self.closePanel()
-                }
-                return nil
-            }
+            let keyCode = event.keyCode
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if flags == .command, let chars = event.charactersIgnoringModifiers?.lowercased() {
-                switch chars {
-                case ",":
-                    self.preferences.refreshLaunchAtLoginStatus()
-                    self.preferences.showingSettings.toggle()
-                    return nil
-                case "r":
-                    self.model.refresh()
-                    return nil
-                case "q":
-                    if !self.model.switchingMode && !self.model.changingOutput {
-                        self.model.quit()
+            let chars = event.charactersIgnoringModifiers?.lowercased()
+            let consumed = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.panel?.isVisible == true else { return false }
+                if keyCode == 53 {
+                    if self.preferences.showingSettings {
+                        self.preferences.showingSettings = false
+                    } else {
+                        self.closePanel()
                     }
-                    return nil
-                default:
-                    break
+                    return true
                 }
+                if flags == .command, let chars {
+                    switch chars {
+                    case ",":
+                        self.preferences.refreshLaunchAtLoginStatus()
+                        self.preferences.showingSettings.toggle()
+                        return true
+                    case "r":
+                        self.model.refresh()
+                        return true
+                    case "q":
+                        if !self.model.switchingMode && !self.model.changingOutput {
+                            self.model.quit()
+                        }
+                        return true
+                    default:
+                        break
+                    }
+                }
+                return false
             }
-            return event
+            return consumed ? nil : event
         }
     }
 

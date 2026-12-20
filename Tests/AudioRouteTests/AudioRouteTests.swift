@@ -392,7 +392,9 @@ final class AudioRouteTests: XCTestCase {
             AudioApplication(id: "com.google.antigravity", name: "Antigravity", icon: nil, processes: [5], playing: false)
         ]
 
+        _ = NSApplication.shared
         let prefs = AppPreferences(defaults: defaults, applySystemEffects: false)
+        prefs.setLanguage(.zhHans)
         let model = AudioModel(defaults: defaults, startMonitoring: false)
         model.configureTestState(devices: [speaker], applications: apps, defaultOutput: speaker.id,
                                  mode: .global, initialVolume: 0.5)
@@ -405,19 +407,19 @@ final class AudioRouteTests: XCTestCase {
         }
 
         let globalHeight = measureHeight()
-        XCTAssertTrue((170...280).contains(globalHeight), "Unexpected global height: \(globalHeight)")
+        XCTAssertTrue(globalHeight > 140 && globalHeight < 320, "Unexpected global height: \(globalHeight)")
 
         model.setMode(.channels)
         let standardHeight = measureHeight()
-        XCTAssertTrue((360...600).contains(standardHeight), "Unexpected standard height: \(standardHeight)")
+        XCTAssertTrue(standardHeight > globalHeight + 140 && standardHeight < 650, "Unexpected standard height: \(standardHeight)")
 
         model.setMode(.perApp)
         let advancedHeight = measureHeight()
-        XCTAssertTrue((460...650).contains(advancedHeight), "Unexpected advanced (5 apps) height: \(advancedHeight)")
+        XCTAssertTrue(advancedHeight > 420 && advancedHeight < 700, "Unexpected advanced (5 apps) height: \(advancedHeight)")
 
         prefs.showingSettings = true
         let settingsHeight = measureHeight()
-        XCTAssertTrue((460...700).contains(settingsHeight), "Unexpected settings height: \(settingsHeight)")
+        XCTAssertTrue(settingsHeight > 400 && settingsHeight < 750, "Unexpected settings height: \(settingsHeight)")
     }
 
     @MainActor

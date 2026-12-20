@@ -5,9 +5,9 @@
 ```text
 Sources/
   SoundChannels/
-    SoundChannelsApp.swift  纯菜单栏下拉面板、底部快捷菜单与内嵌设置界面
-    AppPreferences.swift    外观、皮肤、语言、菜单栏显示、启动模式与开机自启
-    VolumeSlider.swift      保持轨道颜色（随皮肤变化）的原生音量滑条
+    SoundChannelsApp.swift  原生 NSStatusItem + StatusPanel 下拉面板、三栏滑块与内嵌设置界面
+    AppPreferences.swift    外观、皮肤、语言、菜单栏显示、启动模式、固定状态与开机自启
+    VolumeSlider.swift      保持轨道颜色（随皮肤与静音态变化）的原生音量滑条
     AudioModel.swift        界面状态、设置、设备刷新与操作协调
     AudioController.swift   在串行后台队列上管理音频通道
     AudioRoute.swift        单个应用的采集、处理和播放生命周期
@@ -60,8 +60,10 @@ C 音频桥使用 64 抽头、1024 相位的 Blackman 窗 sinc 插值；在建�
 
 旧版 `DuckingProtection` 写入未公开的 `duck` 属性，会留下压低其他客户端声音的状态，导致转播停止后原应用无声。现已移除该属性写入、定时器和保护功能声明。仅检查资源释放或播放进程仍活跃不足以确认恢复，必须检查物理设备输出流的非零信号。
 
-开关的轨道和滑块位置由显式 SwiftUI 样式绘制，不显示重复的开关文字，避免非活动窗口的系统开关灰化导致误读；保留原生 Toggle 的辅助功能语义。音量滑条使用 NSSlider 保留拖动、键盘和辅助功能，仅通过自定义 NSSliderCell 绘制保持蓝色的进度轨道。
+界面层采用原生 AppKit `NSStatusItem` + 非激活式 `StatusPanel`（`NSPanel`，`hidesOnDeactivate = false`）承载 SwiftUI `MixerPanelView`，配合 `FlippedVisualEffectView`（顶部原点对齐）与 `onGeometryChange` 驱动的零时长原子 `setFrame` 更新高度。仅在点击面板外部、按 `Esc` 或再次点击菜单栏图标时收起，避免切焦点导致第三方截图工具无法捕获；底部提供临时「固定面板」按钮（关闭或退出时复位）。`NSStatusItem.button` 使用 `imagePosition = .imageLeading` 同时稳定显示图标与实时音量百分比。顶部与设置页统一采用自绘等宽 `SegmentedTabBar`（`matchedGeometryEffect` 滑动高亮胶囊），卡片容器禁用隐式动画以消除切换闪烁。
 
-自动测试覆盖 C 音频桥的数学与缓冲行为，不能代替系统权限、硬件路由和真实听感验证。调整通道生命周期或设备切换逻辑后，应在打包后的应用中播放音频，检查切换、恢复、设备断开与退出行为。
+开关的轨道和滑块位置由显式 SwiftUI 样式绘制，不显示重复的开关文字，避免非活动窗口的系统开关灰化导致误读；保留原生 Toggle 的辅助功能语义。音量滑条使用 `NSSlider` 保留拖动、键盘和辅助功能，通过自定义 `NSSliderCell` 绘制随皮肤变色、静音时自动灰化的进度轨道。
+
+自动测试共 24 项（含 2 项需本机硬件与采集权限的集成测试），覆盖 C 音频桥数学与缓冲行为、双通道分类与手动覆盖、通话保护筛选、模式切换、偏好设置持久化、菜单栏音量状态及四态面板 `NSHostingView` 高度测量，但仍不能代替系统权限、硬件路由和真实听感验证。调整通道生命周期或设备切换逻辑后，应在打包后的应用中播放音频，检查切换、恢复、设备断开与退出行为。
 
 切换日志使用 subsystem `com.starchfilm.SoundChannels`、category `Audio`，记录复用采集通道时的播放引擎切换耗时。内部耗时不等于用户听到的断音长度。

@@ -379,14 +379,12 @@ struct AppSetting {
     var menuBarVolume: (level: Double?, muted: Bool) {
         switch mode {
         case .global:
-            (masterVolumeAvailable ? masterVolume : nil, masterVolumeAvailable && masterVolume <= 0.001)
+            return (masterVolumeAvailable ? masterVolume : nil, masterVolumeAvailable && masterVolume <= 0.001)
         case .channels:
-            {
-                let media = channelSetting(.media)
-                return (media.muted ? 0 : media.volume, media.muted || media.volume <= 0.001)
-            }()
+            let media = channelSetting(.media)
+            return (media.muted ? 0 : media.volume, media.muted || media.volume <= 0.001)
         case .perApp:
-            (currentDeviceVolume, (currentDeviceVolume ?? 1) <= 0.001)
+            return (currentDeviceVolume, (currentDeviceVolume ?? 1) <= 0.001)
         }
     }
 
